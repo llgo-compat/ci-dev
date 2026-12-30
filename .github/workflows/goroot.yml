@@ -1,0 +1,142 @@
+name: GOROOT (dev)
+
+on:
+  workflow_dispatch:
+    inputs:
+      llgo_repository:
+        description: LLGo repository to test
+        required: true
+        default: xgo-dev/llgo
+        type: string
+      llgo_ref:
+        description: Branch, tag, or commit to test
+        required: true
+        default: dev
+        type: string
+  repository_dispatch:
+    types: [dev-push, goroot]
+  schedule:
+    # 02:00 UTC+8 daily (18:00 UTC)
+    - cron: "0 18 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: goroot-${{ github.event_name }}-${{ github.event.inputs.llgo_ref || github.event.client_payload.sha || 'dev' }}
+  cancel-in-progress: ${{ github.event_name == 'repository_dispatch' }}
+
+env:
+  LLGO_REPOSITORY: ${{ github.event.inputs.llgo_repository || github.event.client_payload.repository || 'xgo-dev/llgo' }}
+  LLGO_REF: ${{ github.event.inputs.llgo_ref || github.event.client_payload.sha || 'dev' }}
+
+jobs:
+  goroot-linux:
+    name: GOROOT/test (Linux ${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: compile-errorcheck-nonrun
+            profile: compile-errorcheck-nonrun
+            shard: 1
+            shards: 1
+          - label: run-1-of-3
+            profile: run-shard
+            shard: 1
+            shards: 3
+          - label: run-2-of-3
+            profile: run-shard
+            shard: 2
+            shards: 3
+          - label: run-3-of-3
+            profile: run-shard
+            shard: 3
+            shards: 3
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LLGO_REPOSITORY }}
+          ref: ${{ env.LLGO_REF }}
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: ci-dev-goroot-${{ matrix.label }}
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build llgo and run GOROOT/test shard
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          bash ./chore/ci_compat_goroot.sh \
+            --llgo "$TMP_DIR/llgo" \
+            --cache-dir "$LLGO_CACHE" \
+            --mode unix \
+            --profile "${{ matrix.profile }}" \
+            --shard "${{ matrix.shard }}" \
+            --shards "${{ matrix.shards }}"
+
+  goroot-windows:
+    name: GOROOT/test smoke (Windows amd64)
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LLGO_REPOSITORY }}
+          ref: ${{ env.LLGO_REF }}
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Configure Visual Studio SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          . (Join-Path $env:GITHUB_WORKSPACE ".github\windows\msvc-target.ps1")
+          $null = Enter-LLGoVisualStudio -GoArch amd64
+          Export-LLGoVisualStudioEnvironment
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: ci-dev-goroot-win
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build llgo and run Windows GOROOT smoke
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
+          "$TMP_DIR/llgo.exe" version
+          bash ./chore/ci_compat_goroot.sh \
+            --llgo "$TMP_DIR/llgo.exe" \
+            --cache-dir "$LLGO_CACHE" \
+            --mode windows \
+            --profile windows-smoke

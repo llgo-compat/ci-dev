@@ -1,0 +1,119 @@
+name: Extras, Arm64 & Self-Host (dev)
+
+on:
+  workflow_dispatch:
+    inputs:
+      llgo_repository:
+        description: LLGo repository to test
+        required: true
+        default: xgo-dev/llgo
+        type: string
+      llgo_ref:
+        description: Branch, tag, or commit to test
+        required: true
+        default: dev
+        type: string
+  repository_dispatch:
+    types: [dev-push, extras]
+  schedule:
+    # 05:00 UTC+8 daily (21:00 UTC)
+    - cron: "0 21 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extras-${{ github.event_name }}-${{ github.event.inputs.llgo_ref || github.event.client_payload.sha || 'dev' }}
+  cancel-in-progress: ${{ github.event_name == 'repository_dispatch' }}
+
+env:
+  LLGO_REPOSITORY: ${{ github.event.inputs.llgo_repository || github.event.client_payload.repository || 'xgo-dev/llgo' }}
+  LLGO_REF: ${{ github.event.inputs.llgo_ref || github.event.client_payload.sha || 'dev' }}
+
+jobs:
+  extras-linux:
+    name: Extras (cmd, cgo, e2e, installer, wasm, simd, demos, debug)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LLGO_REPOSITORY }}
+          ref: ${{ env.LLGO_REF }}
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: ci-dev-extras
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Install shells and GDB
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zsh fish gdb
+
+      - name: Build llgo and run active extra compatibility suites
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          bash ./chore/ci_compat_extras.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
+
+  self-host:
+    name: Self-host bootstrap and smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LLGO_REPOSITORY }}
+          ref: ${{ env.LLGO_REF }}
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: ci-dev-selfhost
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build self-hosted llgo and run smoke
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo-boot" ./cmd/llgo
+          GOWORK=off timeout --kill-after=30s 15m "$TMP_DIR/llgo-boot" build -O0 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/llgo-selfhost" ./cmd/llgo
+          timeout --kill-after=30s 10m "$TMP_DIR/llgo-selfhost" version
+          mkdir -p "$TMP_DIR/smoke"
+          printf 'module example.com/selfhostsmoke\n\ngo 1.24\n' > "$TMP_DIR/smoke/go.mod"
+          printf 'package main\nfunc main() { println("llgo-selfhost-ok") }\n' > "$TMP_DIR/smoke/main.go"
+          (
+            cd "$TMP_DIR/smoke"
+            GOWORK=off "$TMP_DIR/llgo-selfhost" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke-bin" .
+            [[ "$("$TMP_DIR/smoke-bin" 2>&1)" == "llgo-selfhost-ok" ]]
+          )

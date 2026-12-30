@@ -1,0 +1,140 @@
+name: Standard Library (dev)
+
+on:
+  workflow_dispatch:
+    inputs:
+      llgo_repository:
+        description: LLGo repository to test
+        required: true
+        default: xgo-dev/llgo
+        type: string
+      llgo_ref:
+        description: Branch, tag, or commit to test
+        required: true
+        default: dev
+        type: string
+  repository_dispatch:
+    types: [dev-push, std]
+  schedule:
+    # 03:00 UTC+8 daily (19:00 UTC)
+    - cron: "0 19 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: std-${{ github.event_name }}-${{ github.event.inputs.llgo_ref || github.event.client_payload.sha || 'dev' }}
+  cancel-in-progress: ${{ github.event_name == 'repository_dispatch' }}
+
+env:
+  LLGO_REPOSITORY: ${{ github.event.inputs.llgo_repository || github.event.client_payload.repository || 'xgo-dev/llgo' }}
+  LLGO_REF: ${{ github.event.inputs.llgo_ref || github.event.client_payload.sha || 'dev' }}
+
+jobs:
+  std-linux:
+    name: std + go (Linux shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LLGO_REPOSITORY }}
+          ref: ${{ env.LLGO_REF }}
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: ci-dev-std-linux-${{ matrix.shard }}
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build llgo and run sharded std + go suite
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          EXTRA_ARGS=()
+          if [[ "$SHARD" == "3" ]]; then EXTRA_ARGS+=(--with-demos); fi
+          if [[ "$SHARD" == "4" ]]; then EXTRA_ARGS+=(--with-multicore); fi
+          bash ./chore/ci_compat_std.sh \
+            --llgo "$TMP_DIR/llgo" \
+            --cache-dir "$LLGO_CACHE" \
+            --mode unix \
+            --shard "$SHARD" \
+            --shards 4 \
+            "${EXTRA_ARGS[@]}"
+
+  std-windows:
+    name: std + go + windows (Windows shard ${{ matrix.shard }}/3)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LLGO_REPOSITORY }}
+          ref: ${{ env.LLGO_REF }}
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Configure Visual Studio SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          . (Join-Path $env:GITHUB_WORKSPACE ".github\windows\msvc-target.ps1")
+          $null = Enter-LLGoVisualStudio -GoArch amd64
+          Export-LLGoVisualStudioEnvironment
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: ci-dev-std-win-${{ matrix.shard }}
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build llgo and run Windows sharded std + go suite
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
+          "$TMP_DIR/llgo.exe" version
+          EXTRA_ARGS=()
+          if [[ "$SHARD" == "2" ]]; then EXTRA_ARGS+=(--with-demos); fi
+          if [[ "$SHARD" == "3" ]]; then EXTRA_ARGS+=(--with-multicore); fi
+          bash ./chore/ci_compat_std.sh \
+            --llgo "$TMP_DIR/llgo.exe" \
+            --cache-dir "$LLGO_CACHE" \
+            --mode windows \
+            --shard "$SHARD" \
+            --shards 3 \
+            "${EXTRA_ARGS[@]}"

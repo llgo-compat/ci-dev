@@ -1,0 +1,110 @@
+name: Targets & Embedded/Wasm (dev)
+
+on:
+  workflow_dispatch:
+    inputs:
+      llgo_repository:
+        description: LLGo repository to test
+        required: true
+        default: xgo-dev/llgo
+        type: string
+      llgo_ref:
+        description: Branch, tag, or commit to test
+        required: true
+        default: dev
+        type: string
+  repository_dispatch:
+    types: [dev-push, targets]
+  schedule:
+    # 04:00 UTC+8 daily (20:00 UTC)
+    - cron: "0 20 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: targets-${{ github.event_name }}-${{ github.event.inputs.llgo_ref || github.event.client_payload.sha || 'dev' }}
+  cancel-in-progress: ${{ github.event_name == 'repository_dispatch' }}
+
+env:
+  LLGO_REPOSITORY: ${{ github.event.inputs.llgo_repository || github.event.client_payload.repository || 'xgo-dev/llgo' }}
+  LLGO_REF: ${{ github.event.inputs.llgo_ref || github.event.client_payload.sha || 'dev' }}
+
+jobs:
+  embedded-wasm:
+    name: Embedded bare-metal (QEMU) and Wasm matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LLGO_REPOSITORY }}
+          ref: ${{ env.LLGO_REF }}
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: ci-dev-embed-wasm
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Install QEMU emulators and Node.js
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-misc qemu-system-arm nodejs
+          qemu-system-riscv32 --version | head -n 1
+          qemu-system-arm --version | head -n 1
+          node --version
+
+      - name: Cache pinned Wasmtime CLI
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/llgo-wasmtime
+          key: wasmtime-v28.0.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install pinned Wasmtime CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="v28.0.0"
+          PLAT="x86_64-linux"
+          SHA256="677ce3ba138fff0ed6a03564ca7ac43a255d947973ac76e57a67a993d41246c8"
+          DIR="$HOME/.cache/llgo-wasmtime/wasmtime-${VER}-${PLAT}"
+          if [[ ! -x "${DIR}/wasmtime" ]]; then
+            mkdir -p "$HOME/.cache/llgo-wasmtime"
+            curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${VER}/wasmtime-${VER}-${PLAT}.tar.xz" -o /tmp/wasmtime.tar.xz
+            printf '%s  %s\n' "$SHA256" /tmp/wasmtime.tar.xz | sha256sum -c -
+            tar -xJf /tmp/wasmtime.tar.xz -C "$HOME/.cache/llgo-wasmtime"
+            rm -f /tmp/wasmtime.tar.xz
+          fi
+          echo "${DIR}" >> "$GITHUB_PATH"
+          "${DIR}/wasmtime" --version
+
+      - name: Validate target presets, Wasm cross-builds, and bare-metal QEMU E2E
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          go test -count=1 ./target/...
+          (cd test && GOWORK=off go test -count=1 -v -run '^TestE2E_(Embedded|Wasm)' ./e2e)
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          mkdir -p "$TMP_DIR/wasi"
+          printf 'module example.com/wasismoke\n\ngo 1.24\n' > "$TMP_DIR/wasi/go.mod"
+          printf 'package main\nfunc main() { println("llgo-wasi-ok") }\n' > "$TMP_DIR/wasi/main.go"
+          (
+            cd "$TMP_DIR/wasi"
+            GOWORK=off GOOS=wasip1 GOARCH=wasm "$TMP_DIR/llgo" build -O2 -cache-dir="$LLGO_CACHE" -o "$TMP_DIR/smoke.wasm" .
+            [[ "$(wasmtime "$TMP_DIR/smoke.wasm" 2>&1)" == "llgo-wasi-ok" ]]
+          )
